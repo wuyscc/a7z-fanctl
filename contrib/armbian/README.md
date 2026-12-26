@@ -1,11 +1,11 @@
-# Armbian：Cubie A7Z 风扇接口
+# Armbian: Cubie A7Z Fan Interface
 
-适用于 Cubie A7Z 的 Armbian `sun60iw2` vendor 6.6 内核。
-其他板型或主线内核不适用。
+Applies to the Armbian `sun60iw2` vendor 6.6 kernel on Cubie A7Z.
+Does not apply to other boards or mainline kernels.
 
-## 安装
+## Installation
 
-在源码根目录安装工具并执行：
+From the repository root, install the required tools and run:
 
 ```sh
 sudo apt-get update
@@ -13,17 +13,17 @@ sudo apt-get install make device-tree-compiler
 make armbian-install
 ```
 
-命令会检查系统和设备树，在修改前备份启动配置，再安装风扇 overlay。
-已提供风扇接口或已安装相同 overlay 时会跳过；不会替换主 DTB，也不会自动重启。
-备份位于命令输出的 `/boot/cubie-a7z-fanctl-backup.*` 目录。
+The command validates the system and device tree, backs up the boot configuration before making changes, and then installs the fan overlay.
+It skips installation if the fan interface is already exposed or the identical overlay is already installed; it never replaces the main DTB or reboots automatically.
+Backups are stored in the `/boot/a7z-fanctl-backup.*` directory printed by the command.
 
-安装后手动重启：
+After installation, reboot manually:
 
 ```sh
 sudo reboot
 ```
 
-重连后检查风扇接口：
+After reconnecting, verify the fan interface:
 
 ```sh
 for h in /sys/class/hwmon/hwmon*; do
@@ -31,18 +31,18 @@ for h in /sys/class/hwmon/hwmon*; do
 done
 ```
 
-应出现 `pwmfan`。确认风扇转动后，按[主 README](../../README.md)安装并启用服务，
-再观察降速后风扇仍能正常转动。不要让其他服务或内核温控同时控制该风扇。
+`pwmfan` should appear. Once you confirm the fan spins, follow the [main README](../../README.md) to install and enable the service,
+and verify the fan keeps spinning after slowing down. Do not let another service or kernel thermal governor control the same fan simultaneously.
 
-## 回退
+## Rollback
 
-如已启用服务，先停止并禁用；然后编辑 `user_overlays`，仅移除 `cubie-a7z-pwm-fan`，保留其他条目：
+If the service is enabled, stop and disable it first; then edit `user_overlays` to remove only `cubie-a7z-pwm-fan`, leaving any other entries intact:
 
 ```sh
-sudo systemctl disable --now cubie-a7z-fanctl
+sudo systemctl disable --now a7z-fanctl
 sudoedit /boot/armbianEnv.txt
 sudo rm -f /boot/overlay-user/cubie-a7z-pwm-fan.dtbo
 sudo reboot
 ```
 
-如需恢复备份，应先检查备份后新增的启动配置，避免覆盖需要保留的改动。
+If restoring from a backup, review any boot configuration changes made after the backup was taken so you do not overwrite changes you want to keep.

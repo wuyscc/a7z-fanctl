@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install overlay test tools
+        run: sudo apt-get update && sudo apt-get install -y device-tree-compiler
+
+      - name: Fetch locked dependencies
+        run: make fetch
+
+      - name: Run Rust checks and release build
+        run: make check
+
+      - name: Run Armbian installer tests
+        run: make armbian-test

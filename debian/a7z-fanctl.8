@@ -1,12 +1,12 @@
-.TH CUBIE-A7Z-FANCTL 8 "2026-10-19" "0.1.0" "System Administration"
+.TH A7Z-FANCTL 8 "2026-10-19" "0.1.0" "System Administration"
 .SH NAME
-cubie-a7z-fanctl \- temperature based hwmon PWM fan controller
+a7z-fanctl \- temperature based hwmon PWM fan controller
 .SH SYNOPSIS
-.B cubie-a7z-fanctl
+.B a7z-fanctl
 .RB [ --config " PATH"]
 .RB [ --check-config " | " --once ]
 .br
-.B cubie-a7z-fanctl
+.B a7z-fanctl
 .RB [ --help " | " --version ]
 .SH DESCRIPTION
 Controls a PWM fan using the first valid configured temperature sensor.
@@ -18,7 +18,7 @@ write when shutdown_pwm is configured.
 .TP
 .BI --config " PATH"
 Read TOML configuration from PATH. The default is
-/etc/cubie-a7z-fanctl/config.toml.
+/etc/a7z-fanctl/config.toml.
 .TP
 .B --check-config
 Validate configuration without accessing hardware.
@@ -51,7 +51,7 @@ Zero indicates success. Invalid arguments or configuration, failed one-shot
 control, or a failed requested shutdown write return a nonzero status.
 Hardware errors in continuous mode are logged and retried.
 .SH FILES
-.I /etc/cubie-a7z-fanctl/config.toml
+.I /etc/a7z-fanctl/config.toml
 .SH SAFETY
 Fallback PWM devices may control unrelated hardware. Verify device identity.
 The program only inspects pwm1_enable; it never changes that attribute.

@@ -11,17 +11,23 @@ _armbian_install() (
     destination=$boot_dir/overlay-user/$name.dtbo
 
     fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
-    setting() { sed -n "s/^$2=//p" "$1" | tr -d "\"'"; }
+    setting() { sed -n "s/^$2=//p" "$1" | tr -d "\"'\r"; }
+    overlay_count() { grep -c '^user_overlays=' "$env_file" || true; }
     has_overlay() {
         setting "$env_file" user_overlays | tr ' \t' '\n' | grep -Fxq "$name"
+    }
+    other_overlays() {
+        setting "$env_file" user_overlays | tr ' \t' '\n' | { grep -Fvx "$name" || true; } | sed '/^$/d'
+    }
+    snapshot_env() {
+        sed '/^user_overlays=/d' "$env_file" > "$1.config"
+        other_overlays > "$1.overlays"
     }
     as_root() {
         if [ "$(id -u)" = 0 ]; then "$@"; else sudo -- "$@"; fi
     }
-    other_overlays() {
-        setting "$env_file" user_overlays | tr ' \t' '\n' | sed "/^$name\$/d; /^\$/d"
-    }
 
+    # Validate host board, runtime devicetree, and target paths before modifying anything.
     [ "$(uname -s)" = Linux ] || fail 'Armbian on Linux is required.'
     [ -r "$release_file" ] || fail 'Armbian release information is missing.'
     [ "$(setting "$release_file" BOARD)" = cubie-a7z ] || fail 'Only Cubie A7Z is supported.'
@@ -33,18 +39,20 @@ _armbian_install() (
     [ ! -e "$boot_dir/overlay-user" ] || [ -d "$boot_dir/overlay-user" ] || fail 'overlay-user must be a directory.'
     [ ! -L "$destination" ] || fail 'The target overlay must not be a symbolic link.'
     [ ! -e "$destination" ] || [ -f "$destination" ] || fail 'The target overlay must be a regular file.'
-    [ "$(grep -c '^user_overlays=' "$env_file" || true)" -le 1 ] || fail 'Duplicate user_overlays entries.'
+    [ "$(overlay_count)" -le 1 ] || fail 'Duplicate user_overlays entries.'
 
     fan_available=no
     for hwmon in "$system_root"/sys/class/hwmon/hwmon*; do
         if [ -r "$hwmon/name" ] && [ "$(cat "$hwmon/name")" = pwmfan ] && [ -r "$hwmon/pwm1" ]; then
             fan_available=yes
+            break
         fi
     done
     if [ "$fan_available" = yes ] && ! has_overlay; then
         printf '%s\n' 'pwmfan is already available; no overlay is needed.'
         exit 0
     fi
+
     kernel=$(uname -r)
     case "$kernel" in
         6.6.*-vendor-sun60iw2) ;;
@@ -67,6 +75,7 @@ _armbian_install() (
     [ "$(fdtget -t s "$boot_dir/dtb/$dtb" / model)" = 'Radxa Cubie A7Z' ] || fail 'DTB model is not Cubie A7Z.'
 
     work=$(mktemp -d /tmp/cubie-a7z-overlay.XXXXXX)
+    backup=
     restore=no
     had_overlay=no
     cleanup() {
@@ -80,6 +89,8 @@ _armbian_install() (
             else
                 as_root rm -f "$destination" || printf 'Remove incomplete overlay: %s\n' "$destination" >&2
             fi
+        elif [ "$result" -ne 0 ] && [ -n "$backup" ]; then
+            as_root rm -rf "$backup" || :
         fi
         rm -rf "$work" || :
         exit "$result"
@@ -87,6 +98,7 @@ _armbian_install() (
     trap cleanup 0
     trap 'exit 130' INT
     trap 'exit 143' TERM
+
     cp "$source_dir/$name.dts" "$work/$name.dts" || fail 'Cannot read overlay source.'
     "$compiler" -@ -I dts -O dtb -o "$work/$name.dtbo" "$work/$name.dts" || fail 'Overlay compilation failed.'
     fdtoverlay -i "$boot_dir/dtb/$dtb" -o "$work/checked.dtb" "$work/$name.dtbo" || fail 'Overlay does not apply to the board DTB.'
@@ -99,23 +111,22 @@ _armbian_install() (
         exit 0
     fi
 
-    sed '/^user_overlays=/d' "$env_file" > "$work/other.before"
-    other_overlays > "$work/overlays.before"
-    backup=$(as_root mktemp -d "$boot_dir/cubie-a7z-fanctl-backup.XXXXXX")
+    snapshot_env "$work/before"
+    backup=$(as_root mktemp -d "$boot_dir/a7z-fanctl-backup.XXXXXX")
     as_root cp -a "$env_file" "$backup/armbianEnv.txt" || fail 'Cannot back up boot configuration.'
     if [ -e "$destination" ]; then
         as_root cp -a "$destination" "$backup/$name.dtbo" || fail 'Cannot back up the existing overlay.'
         had_overlay=yes
     fi
     printf 'Backup: %s\n' "$backup"
+
     restore=yes
     as_root "$overlay_tool" "$work/$name.dts" || fail 'Overlay installation failed.'
-    [ "$(grep -c '^user_overlays=' "$env_file" || true)" = 1 ] && has_overlay || fail 'Overlay registration failed.'
+    [ "$(overlay_count)" = 1 ] && has_overlay || fail 'Overlay registration failed.'
     cmp -s "$work/$name.dtbo" "$destination" || fail 'Installed overlay does not match the validated output.'
-    sed '/^user_overlays=/d' "$env_file" > "$work/other.after"
-    other_overlays > "$work/overlays.after"
-    cmp -s "$work/other.before" "$work/other.after" || fail 'Unrelated boot configuration was changed.'
-    cmp -s "$work/overlays.before" "$work/overlays.after" || fail 'Other user overlays were changed.'
+    snapshot_env "$work/after"
+    cmp -s "$work/before.config" "$work/after.config" || fail 'Unrelated boot configuration was changed.'
+    cmp -s "$work/before.overlays" "$work/after.overlays" || fail 'Other user overlays were changed.'
     restore=no
     printf '%s\n' 'Overlay installed. Reboot manually when convenient, then install/enable the fan service.'
 )

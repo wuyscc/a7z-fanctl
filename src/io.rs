@@ -3,24 +3,103 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
 };
-/// Small boundary for deterministic tests and fault injection. Never creates PWM nodes.
-pub trait FileIo: Send + Sync {
-    fn read(&self, path: &Path) -> io::Result<String>;
-    fn directories(&self, root: &Path) -> io::Result<Vec<PathBuf>>;
-    fn exists(&self, path: &Path) -> io::Result<bool>;
+
+pub const DEFAULT_HWMON_ROOT: &str = "/sys/class/hwmon";
+pub const MIN_TEMP_MILLIDEGREES: i64 = -40_000;
+pub const MAX_TEMP_MILLIDEGREES: i64 = 150_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HwmonEntry {
+    pub name: String,
+    pub pwm: PathBuf,
+    pub pwm_enable: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HwmonScan {
+    pub entries: Vec<HwmonEntry>,
+    pub warnings: Vec<String>,
+}
+
+/// Seam for sysfs interactions. Never creates PWM nodes.
+pub trait SysfsIo: Send + Sync {
+    fn list_hwmon(&self, root: &Path) -> Result<HwmonScan, String>;
+    fn read_temp(&self, path: &Path) -> Result<i64, String>;
+    fn pwm_exists(&self, path: &Path) -> io::Result<bool>;
     fn write_pwm(&self, path: &Path, value: u8) -> io::Result<()>;
 }
+
 pub struct RealIo;
-impl FileIo for RealIo {
-    fn read(&self, path: &Path) -> io::Result<String> {
-        fs::read_to_string(path)
+
+impl SysfsIo for RealIo {
+    fn list_hwmon(&self, root: &Path) -> Result<HwmonScan, String> {
+        let mut paths = fs::read_dir(root)
+            .map_err(|e| format!("{}: {e}", root.display()))?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(|e| format!("{}: {e}", root.display()))?;
+        paths.sort();
+
+        let mut scan = HwmonScan::default();
+        for path in paths {
+            if !path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with("hwmon"))
+            {
+                continue;
+            }
+            let pwm = path.join("pwm1");
+            match pwm.try_exists() {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    scan.warnings.push(format!("{}: {e}", pwm.display()));
+                    continue;
+                }
+            }
+            let name_path = path.join("name");
+            let name = match fs::read_to_string(&name_path) {
+                Ok(s) => s.trim().to_owned(),
+                Err(e) => {
+                    scan.warnings.push(format!("{}: {e}", name_path.display()));
+                    "<unknown>".into()
+                }
+            };
+            let enable_path = path.join("pwm1_enable");
+            let pwm_enable = match fs::read_to_string(&enable_path) {
+                Ok(s) => Some(s.trim().to_owned()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    scan.warnings
+                        .push(format!("{}: {e}", enable_path.display()));
+                    None
+                }
+            };
+            scan.entries.push(HwmonEntry {
+                name,
+                pwm,
+                pwm_enable,
+            });
+        }
+        Ok(scan)
     }
-    fn directories(&self, root: &Path) -> io::Result<Vec<PathBuf>> {
-        fs::read_dir(root)?.map(|e| e.map(|e| e.path())).collect()
+
+    fn read_temp(&self, path: &Path) -> Result<i64, String> {
+        let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        match text.trim().parse::<i64>() {
+            Ok(raw) if (MIN_TEMP_MILLIDEGREES..=MAX_TEMP_MILLIDEGREES).contains(&raw) => Ok(raw),
+            _ => Err(format!(
+                "{}: invalid millidegree temperature",
+                path.display()
+            )),
+        }
     }
-    fn exists(&self, path: &Path) -> io::Result<bool> {
+
+    fn pwm_exists(&self, path: &Path) -> io::Result<bool> {
         path.try_exists()
     }
+
     fn write_pwm(&self, path: &Path, value: u8) -> io::Result<()> {
         // No create: a hot-unplug race must never create a fake control file.
         let mut file = OpenOptions::new().write(true).truncate(true).open(path)?;

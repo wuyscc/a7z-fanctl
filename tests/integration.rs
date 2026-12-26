@@ -1,69 +1,121 @@
-use cubie_a7z_fanctl::{
+use a7z_fanctl::{
+    cli::{self, Action},
     config::Config,
     controller::FanController,
-    hwmon::HwmonScanner,
-    io::{FileIo, RealIo},
-    logging::LogThrottle,
-    temperature::{calculate_pwm, TemperatureReader},
+    io::{HwmonEntry, HwmonScan, RealIo, SysfsIo},
+    service,
 };
 use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    process::Command,
+    sync::{mpsc, Arc, Mutex},
+    thread,
     time::{Duration, Instant},
 };
-use tempfile::TempDir;
-fn config() -> Config {
-    Config::parse(include_str!("../config/config.toml")).unwrap()
+
+fn base_config() -> Config {
+    let mut config = Config::parse(include_str!("../config/config.toml")).unwrap();
+    config.temp_paths = vec![PathBuf::from("/temp/a")];
+    config
 }
-struct Fixture {
-    dir: TempDir,
-    config: Config,
+
+#[derive(Default)]
+struct FakeState {
+    scan_error: Option<String>,
+    devices: Vec<HwmonEntry>,
+    missing_pwm: BTreeSet<PathBuf>,
+    temps: BTreeMap<PathBuf, Result<i64, String>>,
+    writes: Vec<(PathBuf, u8)>,
+    deny_write: bool,
 }
-impl Fixture {
-    fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir(dir.path().join("hwmon")).unwrap();
-        fs::write(dir.path().join("temp"), "55000\n").unwrap();
-        let mut config = config();
-        config.temp_paths = vec![dir.path().join("temp")];
-        Self { dir, config }
+
+#[derive(Default)]
+struct FakeSysfs {
+    state: Mutex<FakeState>,
+}
+
+impl FakeSysfs {
+    fn add_device(&self, name: &str, pwm: &str, pwm_enable: Option<&str>) -> PathBuf {
+        let path = PathBuf::from(pwm);
+        let mut s = self.state.lock().unwrap();
+        s.missing_pwm.remove(&path);
+        s.devices.push(HwmonEntry {
+            name: name.into(),
+            pwm: path.clone(),
+            pwm_enable: pwm_enable.map(str::to_owned),
+        });
+        path
     }
-    fn device(&self, id: &str, name: &str) -> PathBuf {
-        let path = self.dir.path().join("hwmon").join(id);
-        fs::create_dir_all(&path).unwrap();
-        fs::write(path.join("name"), name).unwrap();
-        fs::write(path.join("pwm1"), "0\n").unwrap();
-        path.join("pwm1")
+
+    fn set_temp(&self, path: &str, value: Result<i64, &str>) {
+        self.state
+            .lock()
+            .unwrap()
+            .temps
+            .insert(path.into(), value.map_err(str::to_owned));
     }
-    fn controller(&self, io: Arc<dyn FileIo>) -> FanController {
-        FanController::new(
-            self.config.clone(),
-            io,
-            HwmonScanner::new(self.dir.path().join("hwmon")),
-        )
+
+    fn remove_pwm(&self, pwm: &Path) {
+        self.state.lock().unwrap().missing_pwm.insert(pwm.into());
+    }
+
+    fn restore_pwm(&self, pwm: &Path) {
+        self.state.lock().unwrap().missing_pwm.remove(pwm);
+    }
+
+    fn writes(&self) -> Vec<(PathBuf, u8)> {
+        self.state.lock().unwrap().writes.clone()
     }
 }
-#[test]
-fn interpolation_boundaries_and_rounding() {
-    let c = config();
-    for (t, expected) in [
-        (0.0, 60),
-        (39.0, 60),
-        (40.0, 60),
-        (57.5, 158),
-        (75.0, 255),
-        (100.0, 255),
-    ] {
-        assert_eq!(calculate_pwm(t, &c), expected);
+
+impl SysfsIo for FakeSysfs {
+    fn list_hwmon(&self, _root: &Path) -> Result<HwmonScan, String> {
+        let s = self.state.lock().unwrap();
+        if let Some(err) = &s.scan_error {
+            return Err(err.clone());
+        }
+        let entries = s
+            .devices
+            .iter()
+            .filter(|d| !s.missing_pwm.contains(&d.pwm))
+            .cloned()
+            .collect();
+        Ok(HwmonScan {
+            entries,
+            warnings: Vec::new(),
+        })
     }
-    for n in -1000..2000 {
-        let value = calculate_pwm(f64::from(n) / 10.0, &c);
-        assert!((60..=255).contains(&value));
+
+    fn read_temp(&self, path: &Path) -> Result<i64, String> {
+        self.state
+            .lock()
+            .unwrap()
+            .temps
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| Err(format!("{}: not found", path.display())))
     }
-    assert_eq!(calculate_pwm(f64::NAN, &c), c.fail_safe_pwm);
+
+    fn pwm_exists(&self, path: &Path) -> io::Result<bool> {
+        Ok(!self.state.lock().unwrap().missing_pwm.contains(path))
+    }
+
+    fn write_pwm(&self, path: &Path, value: u8) -> io::Result<()> {
+        let mut s = self.state.lock().unwrap();
+        if s.deny_write {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        if s.missing_pwm.contains(path) {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        s.writes.push((path.into(), value));
+        Ok(())
+    }
 }
+
 #[test]
 fn invalid_configurations() {
     let text = include_str!("../config/config.toml");
@@ -85,31 +137,64 @@ fn invalid_configurations() {
             "disconnected_retry_seconds = 0",
         ),
         ("max_pwm = 255", "max_pwm = 1"),
+        (
+            "preferred_hwmon_name = \"pwmfan\"",
+            "preferred_hwmon_name = \" pwmfan \"",
+        ),
     ] {
         assert!(Config::parse(&text.replace(from, to)).is_err(), "{to}");
     }
+    assert!(Config::parse(&(text.to_owned() + "\nhysteresis = -1.0\n")).is_err());
+    assert!(Config::parse(&(text.to_owned() + "\nhysteresis = nan\n")).is_err());
+    assert_eq!(Config::parse(text).unwrap().hysteresis, 0.0);
+    assert_eq!(
+        Config::parse(&(text.to_owned() + "\nhysteresis = 2.5\n"))
+            .unwrap()
+            .hysteresis,
+        2.5
+    );
     assert!(Config::parse(&(text.to_owned() + "\nunknown = true\n")).is_err());
     assert!(Config::parse(&text.replace("min_pwm = 60", "")).is_err());
     assert!(Config::parse(&text.replace("shutdown_pwm = 255", ""))
         .unwrap()
         .shutdown_pwm
         .is_none());
-    let mut c = config();
+    let mut c = base_config();
     c.temp_paths.clear();
     assert!(c.validate().is_err());
-    c = config();
+    c = base_config();
     c.temp_paths = vec!["relative".into()];
     assert!(c.validate().is_err());
-    let error = Config::load(Path::new("/nonexistent-cubie-config"))
-        .unwrap_err()
-        .to_string();
+    let error = Config::load(Path::new("/nonexistent-cubie-config")).unwrap_err();
     assert!(error.contains("/nonexistent-cubie-config"));
 }
+
 #[test]
-fn temperature_fallback_and_invalid_values() {
-    let f = Fixture::new();
-    let bad = f.dir.path().join("bad");
-    for value in [
+fn real_io_reads_sysfs_layout_and_never_creates_pwm() {
+    let dir = tempfile::tempdir().unwrap();
+    let hwmon = dir.path().join("hwmon");
+    let dev = hwmon.join("hwmon0");
+    fs::create_dir_all(&dev).unwrap();
+    fs::write(dev.join("name"), "pwmfan\n").unwrap();
+    fs::write(dev.join("pwm1"), "0\n").unwrap();
+    fs::write(dev.join("pwm1_enable"), "2\n").unwrap();
+
+    // Non-hwmon entries and dirs without pwm1 are ignored.
+    fs::create_dir(hwmon.join("other")).unwrap();
+    fs::create_dir(hwmon.join("hwmon1")).unwrap();
+    fs::write(hwmon.join("hwmon1/name"), "thermal\n").unwrap();
+
+    let scan = RealIo.list_hwmon(&hwmon).unwrap();
+    assert_eq!(scan.entries.len(), 1);
+    assert_eq!(scan.entries[0].name, "pwmfan");
+    assert_eq!(scan.entries[0].pwm, dev.join("pwm1"));
+    assert_eq!(scan.entries[0].pwm_enable.as_deref(), Some("2"));
+    assert!(scan.warnings.is_empty());
+
+    let temp = dir.path().join("temp");
+    fs::write(&temp, "55000\n").unwrap();
+    assert_eq!(RealIo.read_temp(&temp).unwrap(), 55_000);
+    for invalid in [
         "nan",
         "55000.1",
         "150001",
@@ -117,159 +202,216 @@ fn temperature_fallback_and_invalid_values() {
         "",
         "9223372036854775808",
     ] {
-        fs::write(&bad, value).unwrap();
-        let (temp, path) = TemperatureReader::read(
-            &RealIo,
-            &[
-                f.dir.path().join("missing"),
-                bad.clone(),
-                f.config.temp_paths[0].clone(),
-            ],
-        )
-        .unwrap();
-        assert_eq!(temp, 55.0);
-        assert_eq!(path, f.config.temp_paths[0]);
+        fs::write(&temp, invalid).unwrap();
+        assert!(RealIo.read_temp(&temp).is_err(), "{invalid}");
     }
-    fs::write(&bad, "40000").unwrap();
-    assert_eq!(
-        TemperatureReader::read(&RealIo, &[bad.clone(), f.config.temp_paths[0].clone()])
-            .unwrap()
-            .1,
-        bad
-    );
-}
-#[test]
-fn discovery_preference_stability_and_no_fallback() {
-    let f = Fixture::new();
-    let fallback = f.device("hwmon1", "other");
-    // With the installed defaults, an unrelated PWM device must remain untouched.
-    let mut ctl = f.controller(Arc::new(RealIo));
-    assert!(ctl.tick(Duration::ZERO).is_err());
-    assert_eq!(fs::read_to_string(&fallback).unwrap(), "0\n");
-    let preferred = f.device("hwmon9", "pwmfan");
-    ctl.tick(Duration::from_secs(10)).unwrap();
-    assert_eq!(fs::read_to_string(&preferred).unwrap(), "144\n");
-    assert_eq!(fs::read_to_string(&fallback).unwrap(), "0\n");
-    let scanner = HwmonScanner::new(f.dir.path().join("hwmon"));
-    let result = scanner.scan(&RealIo, "pwmfan", true).unwrap();
-    assert_eq!(result.selected.unwrap().pwm, preferred);
-    assert!(!result.warnings.is_empty());
-    for _ in 0..5 {
-        assert_eq!(
-            scanner
-                .scan(&RealIo, "absent", true)
-                .unwrap()
-                .selected
-                .unwrap()
-                .pwm,
-            fallback
-        );
-    }
-    assert!(scanner
-        .scan(&RealIo, "absent", false)
-        .unwrap()
-        .selected
-        .is_none());
-}
-#[derive(Default)]
-struct MockIo {
-    writes: Mutex<Vec<(PathBuf, u8)>>,
-    deny: Mutex<bool>,
-}
-impl FileIo for MockIo {
-    fn read(&self, p: &Path) -> io::Result<String> {
-        RealIo.read(p)
-    }
-    fn directories(&self, p: &Path) -> io::Result<Vec<PathBuf>> {
-        RealIo.directories(p)
-    }
-    fn exists(&self, p: &Path) -> io::Result<bool> {
-        RealIo.exists(p)
-    }
-    fn write_pwm(&self, p: &Path, v: u8) -> io::Result<()> {
-        if *self.deny.lock().unwrap() {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        }
-        RealIo.write_pwm(p, v)?;
-        self.writes.lock().unwrap().push((p.into(), v));
-        Ok(())
-    }
-}
-#[test]
-fn deduplication_disappearance_and_rediscovery() {
-    let f = Fixture::new();
-    let first = f.device("hwmon0", "pwmfan");
-    let io = Arc::new(MockIo::default());
-    let mut ctl = f.controller(io.clone());
-    ctl.tick(Duration::ZERO).unwrap();
-    ctl.tick(Duration::from_secs(2)).unwrap();
-    assert_eq!(io.writes.lock().unwrap().len(), 1);
-    fs::remove_file(&first).unwrap();
-    assert!(ctl.tick(Duration::from_secs(4)).is_err());
-    assert!(!first.exists());
-    assert_eq!(ctl.wait_duration(), Duration::from_secs(5));
-    let second = f.device("hwmon2", "pwmfan");
-    ctl.tick(Duration::from_secs(9)).unwrap();
-    assert_eq!(io.writes.lock().unwrap().last().unwrap().0, second);
-    fs::remove_file(&second).unwrap();
-    ctl.tick(Duration::from_secs(11)).unwrap_err();
-    fs::write(&second, "0").unwrap();
-    ctl.tick(Duration::from_secs(16)).unwrap();
-    assert_eq!(io.writes.lock().unwrap().len(), 3);
-}
-#[test]
-fn fail_safe_permission_recovery_and_shutdown() {
-    let f = Fixture::new();
-    let pwm = f.device("hwmon0", "pwmfan");
-    fs::write(pwm.with_file_name("pwm1_enable"), "2\n").unwrap();
-    let io = Arc::new(MockIo::default());
-    let mut ctl = f.controller(io.clone());
-    *io.deny.lock().unwrap() = true;
-    let e = ctl.tick(Duration::ZERO).unwrap_err();
-    assert!(e.contains("requires write access"));
-    *io.deny.lock().unwrap() = false;
-    ctl.tick(Duration::from_secs(5)).unwrap();
-    fs::remove_file(&f.config.temp_paths[0]).unwrap();
-    ctl.tick(Duration::from_secs(7)).unwrap();
-    assert_eq!(fs::read_to_string(&pwm).unwrap(), "255\n");
-    assert_eq!(
-        fs::read_to_string(pwm.with_file_name("pwm1_enable")).unwrap(),
-        "2\n"
-    );
-    ctl.shutdown().unwrap();
-    assert_eq!(io.writes.lock().unwrap().len(), 3);
-    ctl.config.shutdown_pwm = None;
-    ctl.shutdown().unwrap();
-    assert_eq!(io.writes.lock().unwrap().len(), 3);
-}
-#[test]
-fn initial_absence_retries_and_no_file_creation() {
-    let f = Fixture::new();
-    let mut ctl = f.controller(Arc::new(RealIo));
-    assert!(ctl.tick(Duration::ZERO).is_err());
-    assert_eq!(ctl.wait_duration(), Duration::from_secs(10));
-    let pwm = f.device("hwmon5", "pwmfan");
-    ctl.tick(Duration::from_secs(10)).unwrap();
+
+    let pwm = dev.join("pwm1");
+    RealIo.write_pwm(&pwm, 128).unwrap();
+    assert_eq!(fs::read_to_string(&pwm).unwrap(), "128\n");
     fs::remove_file(&pwm).unwrap();
     assert!(RealIo.write_pwm(&pwm, 100).is_err());
     assert!(!pwm.exists());
 }
+
 #[test]
-fn throttle_recovers_and_uses_monotonic_time() {
-    let mut throttle = LogThrottle::default();
-    let interval = Duration::from_secs(10);
-    assert!(throttle.ready("x", Duration::ZERO, interval));
-    assert!(!throttle.ready("x", Duration::from_secs(2), interval));
-    assert!(throttle.ready("x", Duration::from_secs(10), interval));
-    assert!(throttle.recover("x"));
-    assert!(!throttle.recover("x"));
-    assert!(throttle.ready("x", Duration::from_secs(11), interval));
+fn discovery_preference_max_temp_and_no_fallback() {
+    let mut cfg = base_config();
+    cfg.temp_paths = vec!["/temp/a".into(), "/temp/b".into()];
+    let io = Arc::new(FakeSysfs::default());
+    let fallback = io.add_device("other", "/hwmon/hwmon1/pwm1", None);
+    io.set_temp("/temp/a", Ok(40_000));
+    io.set_temp("/temp/b", Ok(55_000));
+
+    // Default config disallows fallback to unrelated PWM devices.
+    let mut ctl = FanController::new(cfg, io.clone(), "/hwmon");
+    assert!(ctl.tick(Duration::ZERO).is_err());
+    assert!(io.writes().is_empty());
+
+    let preferred = io.add_device("pwmfan", "/hwmon/hwmon9/pwm1", Some("2"));
+    ctl.tick(Duration::from_secs(10)).unwrap();
+    // Uses hottest sensor (55°C -> PWM 144) on preferred device only.
+    assert_eq!(io.writes(), vec![(preferred.clone(), 144)]);
+    assert_ne!(preferred, fallback);
+
+    // One broken sensor falls back to remaining valid sensor.
+    io.set_temp("/temp/b", Err("sensor fault"));
+    ctl.tick(Duration::from_secs(12)).unwrap();
+    assert_eq!(io.writes().last(), Some(&(preferred, 60)));
 }
+
 #[test]
-fn cli_help_version_validation_and_errors() {
-    let binary = env!("CARGO_BIN_EXE_cubie-a7z-fanctl");
-    let f = Fixture::new();
-    let path = f.dir.path().join("config.toml");
+fn deduplication_disappearance_and_rediscovery() {
+    let io = Arc::new(FakeSysfs::default());
+    let first = io.add_device("pwmfan", "/hwmon/hwmon0/pwm1", None);
+    io.set_temp("/temp/a", Ok(55_000));
+    let mut ctl = FanController::new(base_config(), io.clone(), "/hwmon");
+
+    ctl.tick(Duration::ZERO).unwrap();
+    ctl.tick(Duration::from_secs(2)).unwrap();
+    assert_eq!(io.writes().len(), 1);
+
+    io.remove_pwm(&first);
+    assert!(ctl.tick(Duration::from_secs(4)).is_err());
+    assert_eq!(ctl.wait_duration(), Duration::from_secs(5));
+
+    let second = io.add_device("pwmfan", "/hwmon/hwmon2/pwm1", None);
+    ctl.tick(Duration::from_secs(9)).unwrap();
+    assert_eq!(io.writes().last(), Some(&(second.clone(), 144)));
+
+    io.remove_pwm(&second);
+    ctl.tick(Duration::from_secs(11)).unwrap_err();
+    io.restore_pwm(&second);
+    ctl.tick(Duration::from_secs(16)).unwrap();
+    assert_eq!(io.writes().len(), 3);
+}
+
+#[test]
+fn fail_safe_permission_recovery_and_shutdown() {
+    let io = Arc::new(FakeSysfs::default());
+    let pwm = io.add_device("pwmfan", "/hwmon/hwmon0/pwm1", Some("2"));
+    io.set_temp("/temp/a", Ok(55_000));
+    let mut ctl = FanController::new(base_config(), io.clone(), "/hwmon");
+
+    io.state.lock().unwrap().deny_write = true;
+    let err = ctl.tick(Duration::ZERO).unwrap_err();
+    assert!(err.contains("requires write access"));
+
+    io.state.lock().unwrap().deny_write = false;
+    ctl.tick(Duration::from_secs(5)).unwrap();
+
+    io.set_temp("/temp/a", Err("unplugged"));
+    ctl.tick(Duration::from_secs(7)).unwrap();
+    assert_eq!(io.writes().last(), Some(&(pwm.clone(), 255)));
+
+    ctl.shutdown().unwrap();
+    assert_eq!(io.writes().len(), 3);
+
+    let mut no_shutdown = base_config();
+    no_shutdown.shutdown_pwm = None;
+    let mut ctl2 = FanController::new(no_shutdown, io.clone(), "/hwmon");
+    ctl2.shutdown().unwrap();
+    assert_eq!(io.writes().len(), 3);
+}
+
+#[test]
+fn hysteresis_holds_speed_on_small_cooldown() {
+    let mut cfg = base_config();
+    cfg.hysteresis = 2.0;
+    let io = Arc::new(FakeSysfs::default());
+    let pwm = io.add_device("pwmfan", "/hwmon/hwmon0/pwm1", None);
+    let mut ctl = FanController::new(cfg, io.clone(), "/hwmon");
+
+    io.set_temp("/temp/a", Ok(60_000));
+    ctl.tick(Duration::ZERO).unwrap();
+    assert_eq!(io.writes().len(), 1);
+    let high = io.writes()[0].1;
+
+    // Small drop below hysteresis threshold keeps previous speed.
+    io.set_temp("/temp/a", Ok(59_000));
+    ctl.tick(Duration::from_secs(2)).unwrap();
+    assert_eq!(io.writes().len(), 1);
+
+    // Heating up responds immediately.
+    io.set_temp("/temp/a", Ok(62_000));
+    ctl.tick(Duration::from_secs(4)).unwrap();
+    assert_eq!(io.writes().len(), 2);
+    assert!(io.writes()[1].1 > high);
+
+    // Drop reaching hysteresis threshold lowers speed.
+    io.set_temp("/temp/a", Ok(60_000));
+    ctl.tick(Duration::from_secs(6)).unwrap();
+    assert_eq!(io.writes().len(), 3);
+    assert_eq!(io.writes()[2], (pwm, high));
+}
+
+#[test]
+fn scan_error_and_shutdown_rescan() {
+    let io = Arc::new(FakeSysfs::default());
+    io.state.lock().unwrap().scan_error = Some("missing hwmon".into());
+    let mut ctl = FanController::new(base_config(), io.clone(), "/hwmon");
+    assert!(ctl.tick(Duration::ZERO).is_err());
+
+    io.state.lock().unwrap().scan_error = None;
+    let pwm = io.add_device("pwmfan", "/hwmon/hwmon0/pwm1", None);
+    ctl.shutdown().unwrap();
+    assert_eq!(io.writes(), vec![(pwm, 255)]);
+}
+
+#[test]
+fn loop_once_missing_device_and_stop_signal_in_process() {
+    // --once with no device fails immediately without spawning threads.
+    let empty_io = Arc::new(FakeSysfs::default());
+    let ctl = FanController::new(base_config(), empty_io, "/hwmon");
+    let (_tx, rx) = mpsc::channel();
+    let err = service::run_with_stop(ctl, true, &rx).unwrap_err();
+    assert!(err.contains("no PWM device"));
+
+    // --once with device writes PWM and preserves it (no shutdown write).
+    let once_io = Arc::new(FakeSysfs::default());
+    let pwm = once_io.add_device("pwmfan", "/hwmon/hwmon0/pwm1", None);
+    once_io.set_temp("/temp/a", Ok(55_000));
+    let ctl = FanController::new(base_config(), once_io.clone(), "/hwmon");
+    let (_tx, rx) = mpsc::channel();
+    service::run_with_stop(ctl, true, &rx).unwrap();
+    assert_eq!(once_io.writes(), vec![(pwm, 144)]);
+
+    // Long poll interval is interrupted immediately by stop signal and writes shutdown_pwm.
+    let mut cfg = base_config();
+    cfg.poll_interval_seconds = 60;
+    cfg.shutdown_pwm = Some(240);
+    let io = Arc::new(FakeSysfs::default());
+    let pwm = io.add_device("pwmfan", "/hwmon/hwmon0/pwm1", None);
+    io.set_temp("/temp/a", Ok(55_000));
+    let ctl = FanController::new(cfg, io.clone(), "/hwmon");
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || service::run_with_stop(ctl, false, &rx));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while io.writes().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(io.writes(), vec![(pwm.clone(), 144)]);
+    tx.send(15).unwrap();
+    handle.join().unwrap().unwrap();
+    assert_eq!(io.writes(), vec![(pwm.clone(), 144), (pwm, 240)]);
+}
+
+#[test]
+fn cli_parsing_and_binary_flags() {
+    let args = |items: &[&str]| {
+        items
+            .iter()
+            .map(|s| OsString::from(*s))
+            .collect::<Vec<OsString>>()
+    };
+    assert_eq!(cli::parse_args(args(&["--help"])).unwrap(), Action::Help);
+    assert_eq!(
+        cli::parse_args(args(&["--version"])).unwrap(),
+        Action::Version
+    );
+    assert_eq!(
+        cli::parse_args(args(&["--check-config", "--config", "/x.toml"])).unwrap(),
+        Action::CheckConfig(PathBuf::from("/x.toml"))
+    );
+    assert_eq!(
+        cli::parse_args(args(&["--once", "--config", "/x.toml"])).unwrap(),
+        Action::Run {
+            config: PathBuf::from("/x.toml"),
+            once: true
+        }
+    );
+    for invalid in [
+        &["--bad"][..],
+        &["--config"][..],
+        &["--once", "--check-config"][..],
+        &["--version", "--once"][..],
+    ] {
+        assert!(cli::parse_args(args(invalid)).is_err(), "{invalid:?}");
+    }
+
+    let binary = env!("CARGO_BIN_EXE_a7z-fanctl");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
     fs::write(&path, include_str!("../config/config.toml")).unwrap();
     for option in ["--help", "--version"] {
         let output = Command::new(binary).arg(option).output().unwrap();
@@ -291,19 +433,6 @@ fn cli_help_version_validation_and_errors() {
         .unwrap()
         .status
         .success());
-    for args in [
-        vec!["--bad"],
-        vec!["--config"],
-        vec!["--once", "--check-config"],
-        vec!["--version", "--once"],
-    ] {
-        assert!(!Command::new(binary)
-            .args(args)
-            .output()
-            .unwrap()
-            .status
-            .success());
-    }
     fs::write(&path, "invalid").unwrap();
     assert!(!Command::new(binary)
         .args(["--check-config", "--config"])
@@ -312,139 +441,4 @@ fn cli_help_version_validation_and_errors() {
         .unwrap()
         .status
         .success());
-}
-// A child test process runs the same production service loop with an injected sysfs root.
-#[test]
-#[ignore = "subprocess fixture only"]
-fn service_child() {
-    let Ok(root) = std::env::var("CUBIE_TEST_ROOT") else {
-        return;
-    };
-    let template = include_str!("../config/config.toml");
-    let begin = template.find("temp_paths").unwrap();
-    let end = template.find(']').unwrap() + 1;
-    let temp = Path::new(&root).join("temp");
-    let text = format!(
-        "{}temp_paths = [{}]{}",
-        &template[..begin],
-        toml::Value::String(temp.display().to_string()),
-        &template[end..]
-    );
-    let text = text
-        .replace("shutdown_pwm = 255", "shutdown_pwm = 240")
-        .replace("poll_interval_seconds = 2", "poll_interval_seconds = 60");
-    let path = Path::new(&root).join("child.toml");
-    fs::write(&path, text).unwrap();
-    let mut args = vec![std::ffi::OsString::from("--config"), path.into_os_string()];
-    if std::env::var_os("CUBIE_TEST_ONCE").is_some() {
-        args.push("--once".into());
-    }
-    let result =
-        cubie_a7z_fanctl::cli::run(args, Arc::new(RealIo), &Path::new(&root).join("hwmon"));
-    if let Err(e) = result {
-        eprintln!("{e}");
-        std::process::exit(1);
-    }
-}
-#[test]
-fn subprocess_once_preserves_pwm() {
-    let f = Fixture::new();
-    let pwm = f.device("hwmon0", "pwmfan");
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "service_child", "--nocapture"])
-        .env("CUBIE_TEST_ROOT", f.dir.path())
-        .env("CUBIE_TEST_ONCE", "1")
-        .stdout(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success());
-    assert_eq!(fs::read_to_string(pwm).unwrap(), "144\n");
-}
-#[test]
-#[cfg(unix)]
-fn subprocess_signals_interrupt_long_wait() {
-    for signal in ["-TERM", "-INT"] {
-        let f = Fixture::new();
-        let pwm = f.device("hwmon0", "pwmfan");
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "service_child", "--nocapture"])
-            .env("CUBIE_TEST_ROOT", f.dir.path())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let start = Instant::now();
-        while fs::read_to_string(&pwm).unwrap() == "0\n" {
-            if start.elapsed() > Duration::from_secs(5) {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("service did not write initial PWM");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(Command::new("kill")
-            .arg(signal)
-            .arg(child.id().to_string())
-            .status()
-            .unwrap()
-            .success());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success());
-                break;
-            }
-            if Instant::now() > deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("signal did not interrupt wait");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(fs::read_to_string(pwm).unwrap(), "240\n");
-    }
-}
-
-#[test]
-fn subprocess_once_missing_device_fails() {
-    let f = Fixture::new();
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "service_child", "--nocapture"])
-        .env("CUBIE_TEST_ROOT", f.dir.path())
-        .env("CUBIE_TEST_ONCE", "1")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("no PWM device"));
-}
-
-struct NoHardware;
-impl FileIo for NoHardware {
-    fn read(&self, _: &Path) -> io::Result<String> {
-        panic!("hardware read in check-config")
-    }
-    fn directories(&self, _: &Path) -> io::Result<Vec<PathBuf>> {
-        panic!("hardware scan in check-config")
-    }
-    fn exists(&self, _: &Path) -> io::Result<bool> {
-        panic!("hardware lookup in check-config")
-    }
-    fn write_pwm(&self, _: &Path, _: u8) -> io::Result<()> {
-        panic!("hardware write in check-config")
-    }
-}
-#[test]
-fn check_config_never_accesses_hardware() {
-    let f = Fixture::new();
-    let path = f.dir.path().join("check.toml");
-    fs::write(&path, include_str!("../config/config.toml")).unwrap();
-    cubie_a7z_fanctl::cli::run(
-        vec![
-            "--check-config".into(),
-            "--config".into(),
-            path.into_os_string(),
-        ],
-        Arc::new(NoHardware),
-        Path::new("/unreachable-hardware"),
-    )
-    .unwrap();
 }

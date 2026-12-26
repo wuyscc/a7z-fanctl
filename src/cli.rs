@@ -1,26 +1,42 @@
-use crate::{
-    config::{Config, DEFAULT_CONFIG},
-    controller::FanController,
-    hwmon::HwmonScanner,
-    io::FileIo,
-    logging::log,
-};
-use std::{
-    ffi::OsString,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{ffi::OsString, path::PathBuf};
+
+use crate::config::DEFAULT_CONFIG;
+
 const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
-const HELP: &str = "Usage: cubie-a7z-fanctl [--config PATH] [--check-config | --once]\n  --config PATH    Configuration (default /etc/cubie-a7z-fanctl/config.toml)\n  --check-config   Validate without hardware access\n  --once           One control cycle; keep resulting PWM\n  --help           Show help\n  --version        Show version";
-pub fn run(
-    args: impl IntoIterator<Item = OsString>,
-    io: Arc<dyn FileIo>,
-    hwmon_root: &Path,
-) -> Result<(), String> {
+const HELP: &str = "Usage: a7z-fanctl [--config PATH] [--check-config | --once]\n  --config PATH    Configuration (default /etc/a7z-fanctl/config.toml)\n  --check-config   Validate without hardware access\n  --once           One control cycle; keep resulting PWM\n  --help           Show help\n  --version        Show version";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Help,
+    Version,
+    CheckConfig(PathBuf),
+    Run { config: PathBuf, once: bool },
+}
+
+enum Mode {
+    CheckConfig,
+    Once,
+}
+
+enum Info {
+    Help,
+    Version,
+}
+
+pub fn print_version() {
+    println!("{VERSION}");
+}
+
+pub fn print_help() {
+    println!("{VERSION}");
+    println!("{HELP}");
+}
+
+pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
     let mut args = args.into_iter();
     let mut path = PathBuf::from(DEFAULT_CONFIG);
     let mut mode = None;
-    let mut informational = None;
+    let mut info = None;
     let mut has_config = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -31,12 +47,10 @@ pub fn run(
                     .ok_or("--config requires PATH")?;
                 has_config = true;
             }
-            Some("--once" | "--check-config") if mode.is_none() => {
-                mode = arg.to_str().map(str::to_owned)
-            }
-            Some("--help" | "--version") if informational.is_none() => {
-                informational = arg.to_str().map(str::to_owned)
-            }
+            Some("--once") if mode.is_none() => mode = Some(Mode::Once),
+            Some("--check-config") if mode.is_none() => mode = Some(Mode::CheckConfig),
+            Some("--help") if info.is_none() => info = Some(Info::Help),
+            Some("--version") if info.is_none() => info = Some(Info::Version),
             _ => {
                 return Err(format!(
                     "unknown, duplicate or conflicting argument: {}",
@@ -45,22 +59,24 @@ pub fn run(
             }
         }
     }
-    if let Some(info) = informational {
+    if let Some(info) = info {
         if mode.is_some() || has_config {
             return Err("--help/--version cannot be combined with control options".into());
         }
-        println!("{VERSION}");
-        if info == "--help" {
-            println!("{HELP}");
-        }
-        return Ok(());
+        return Ok(match info {
+            Info::Help => Action::Help,
+            Info::Version => Action::Version,
+        });
     }
-    let config = Config::load(&path).map_err(|e| e.to_string())?;
-    if mode.as_deref() == Some("--check-config") {
-        log("info", format!("{}: configuration valid", path.display()));
-        return Ok(());
-    }
-    // The hwmon root is injectable through the library, not a production CLI option.
-    let controller = FanController::new(config, io, HwmonScanner::new(hwmon_root));
-    crate::service::run(controller, mode.as_deref() == Some("--once"))
+    Ok(match mode {
+        Some(Mode::CheckConfig) => Action::CheckConfig(path),
+        Some(Mode::Once) => Action::Run {
+            config: path,
+            once: true,
+        },
+        None => Action::Run {
+            config: path,
+            once: false,
+        },
+    })
 }

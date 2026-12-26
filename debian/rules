@@ -18,8 +18,8 @@ ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
 endif
 
 override_dh_auto_install:
-	install -D -m 0755 target/release/cubie-a7z-fanctl debian/tmp/usr/sbin/cubie-a7z-fanctl
-	install -D -m 0644 config/config.toml debian/tmp/etc/cubie-a7z-fanctl/config.toml
+	install -D -m 0755 target/release/a7z-fanctl debian/tmp/usr/sbin/a7z-fanctl
+	install -D -m 0644 config/config.toml debian/tmp/etc/a7z-fanctl/config.toml
 
 override_dh_installsystemd:
 	dh_installsystemd --no-enable --no-start --restart-after-upgrade

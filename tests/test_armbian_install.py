@@ -115,7 +115,7 @@ class ArmbianInstallerTests(unittest.TestCase):
                               text=True, capture_output=True, timeout=20)
 
     def backups(self):
-        return sorted(self.boot.glob("cubie-a7z-fanctl-backup.*"))
+        return sorted(self.boot.glob("a7z-fanctl-backup.*"))
 
     def native_fan(self):
         hwmon = self.root / "sys/class/hwmon/hwmon3"

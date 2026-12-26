@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    branches: [master, main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    name: Compute next semver tag
+    runs-on: ubuntu-latest
+    outputs:
+      bump: ${{ steps.check.outputs.bump }}
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Calculate bumped version with git-cliff
+        id: cliff
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --bumped-version
+
+      - name: Validate new tag
+        id: check
+        env:
+          CLIFF_CONTENT: ${{ steps.cliff.outputs.content }}
+        run: |
+          TAG="$(printf '%s' "$CLIFF_CONTENT" | tr -d '[:space:]')"
+          if [ -z "$TAG" ] || git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "No new release tag needed (got: ${TAG:-empty})."
+            echo "bump=false" >> "$GITHUB_OUTPUT"
+          else
+            VERSION="${TAG#v}"
+            echo "Next release: $TAG ($VERSION)"
+            echo "bump=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-and-release:
+    name: Build Debian 13 arm64 artifacts and release
+    needs: version
+    if: needs.version.outputs.bump == 'true'
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: debian:trixie
+    steps:
+      - name: Install Debian build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential debhelper cargo rustc rustfmt rust-clippy \
+            python3 lintian dpkg-dev git ca-certificates curl
+
+      - name: Checkout full history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Generate release notes with git-cliff
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --unreleased --tag "${{ needs.version.outputs.tag }}" --output RELEASE_NOTES.md
+
+      - name: Sync version into Cargo.toml and debian/changelog
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          sed -i "s/^version = \".*\"/version = \"${VERSION}\"/" Cargo.toml
+          DATE=$(date -R)
+          printf '%s\n' \
+            "a7z-fanctl (${VERSION}-1) unstable; urgency=medium" \
+            "" \
+            "  * Automated release ${TAG}." \
+            "" \
+            " -- Cubie A7Z fanctl contributors <a7z-fanctl@users.noreply.github.com>  ${DATE}" \
+            > debian/changelog
+
+      - name: Fetch locked dependencies
+        run: make fetch
+
+      - name: Build .deb, .tar.gz, and SHA256SUMS
+        run: make release
+
+      - name: Create and push git tag
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Release $TAG"
+          git push origin "refs/tags/$TAG"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: ${{ needs.version.outputs.tag }}
+          body_path: RELEASE_NOTES.md
+          files: |
+            dist/*.deb
+            dist/*.tar.gz
+            dist/SHA256SUMS

@@ -2,9 +2,9 @@
 pub mod cli;
 pub mod config;
 pub mod controller;
-pub mod error;
-pub mod hwmon;
 pub mod io;
-pub mod logging;
 pub mod service;
-pub mod temperature;
+
+pub fn log(level: &str, message: impl std::fmt::Display) {
+    eprintln!("{level}: {message}");
+}

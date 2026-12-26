@@ -3,7 +3,7 @@
 
 # Debian staging, generated helper files and package artifacts.
 /debian/.debhelper/
-/debian/cubie-a7z-fanctl/
+/debian/a7z-fanctl/
 /debian/tmp/
 /debian/debhelper-build-stamp
 /debian/files

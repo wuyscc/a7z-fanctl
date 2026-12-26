@@ -1,22 +1,30 @@
 [Unit]
 Description=Cubie A7Z PWM fan controller
-Documentation=man:cubie-a7z-fanctl(8)
+Documentation=man:a7z-fanctl(8)
 After=local-fs.target
 ConditionPathExists=/sys/class/hwmon
 
 [Service]
 Type=simple
-ExecStart=/usr/sbin/cubie-a7z-fanctl --config /etc/cubie-a7z-fanctl/config.toml
+ExecStart=/usr/sbin/a7z-fanctl --config /etc/a7z-fanctl/config.toml
 Restart=on-failure
 RestartSec=5
 User=root
 Group=root
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateNetwork=true
 ProtectHome=true
 ProtectSystem=strict
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+RestrictAddressFamilies=none
+RestrictNamespaces=true
+RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
+MemoryDenyWriteExecute=true
 
 [Install]
 WantedBy=multi-user.target
