@@ -8,7 +8,7 @@ use a7z_fanctl::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    fs, io,
+    fs,
     path::{Path, PathBuf},
     process::Command,
     sync::{mpsc, Arc, Mutex},
@@ -99,17 +99,17 @@ impl SysfsIo for FakeSysfs {
             .unwrap_or_else(|| Err(format!("{}: not found", path.display())))
     }
 
-    fn pwm_exists(&self, path: &Path) -> io::Result<bool> {
+    fn pwm_exists(&self, path: &Path) -> Result<bool, String> {
         Ok(!self.state.lock().unwrap().missing_pwm.contains(path))
     }
 
-    fn write_pwm(&self, path: &Path, value: u8) -> io::Result<()> {
+    fn write_pwm(&self, path: &Path, value: u8) -> Result<(), String> {
         let mut s = self.state.lock().unwrap();
         if s.deny_write {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            return Err(format!("{}: permission denied", path.display()));
         }
         if s.missing_pwm.contains(path) {
-            return Err(io::Error::from(io::ErrorKind::NotFound));
+            return Err(format!("{}: not found", path.display()));
         }
         s.writes.push((path.into(), value));
         Ok(())
@@ -224,7 +224,7 @@ fn discovery_preference_max_temp_and_no_fallback() {
     io.set_temp("/temp/b", Ok(55_000));
 
     // Default config disallows fallback to unrelated PWM devices.
-    let mut ctl = FanController::new(cfg, io.clone(), "/hwmon");
+    let mut ctl = FanController::new(cfg, io.clone(), "/hwmon").unwrap();
     assert!(ctl.tick(Duration::ZERO).is_err());
     assert!(io.writes().is_empty());
 
@@ -241,11 +241,19 @@ fn discovery_preference_max_temp_and_no_fallback() {
 }
 
 #[test]
+fn controller_rejects_invalid_config() {
+    let mut cfg = base_config();
+    cfg.temp_min = cfg.temp_max;
+    let io = Arc::new(FakeSysfs::default());
+    assert!(FanController::new(cfg, io, "/hwmon").is_err());
+}
+
+#[test]
 fn deduplication_disappearance_and_rediscovery() {
     let io = Arc::new(FakeSysfs::default());
     let first = io.add_device("pwmfan", "/hwmon/hwmon0/pwm1", None);
     io.set_temp("/temp/a", Ok(55_000));
-    let mut ctl = FanController::new(base_config(), io.clone(), "/hwmon");
+    let mut ctl = FanController::new(base_config(), io.clone(), "/hwmon").unwrap();
 
     ctl.tick(Duration::ZERO).unwrap();
     ctl.tick(Duration::from_secs(2)).unwrap();
@@ -271,11 +279,11 @@ fn fail_safe_permission_recovery_and_shutdown() {
     let io = Arc::new(FakeSysfs::default());
     let pwm = io.add_device("pwmfan", "/hwmon/hwmon0/pwm1", Some("2"));
     io.set_temp("/temp/a", Ok(55_000));
-    let mut ctl = FanController::new(base_config(), io.clone(), "/hwmon");
+    let mut ctl = FanController::new(base_config(), io.clone(), "/hwmon").unwrap();
 
     io.state.lock().unwrap().deny_write = true;
     let err = ctl.tick(Duration::ZERO).unwrap_err();
-    assert!(err.contains("requires write access"));
+    assert!(err.contains("permission denied"));
 
     io.state.lock().unwrap().deny_write = false;
     ctl.tick(Duration::from_secs(5)).unwrap();
@@ -289,7 +297,7 @@ fn fail_safe_permission_recovery_and_shutdown() {
 
     let mut no_shutdown = base_config();
     no_shutdown.shutdown_pwm = None;
-    let mut ctl2 = FanController::new(no_shutdown, io.clone(), "/hwmon");
+    let mut ctl2 = FanController::new(no_shutdown, io.clone(), "/hwmon").unwrap();
     ctl2.shutdown().unwrap();
     assert_eq!(io.writes().len(), 3);
 }
@@ -300,7 +308,7 @@ fn hysteresis_holds_speed_on_small_cooldown() {
     cfg.hysteresis = 2.0;
     let io = Arc::new(FakeSysfs::default());
     let pwm = io.add_device("pwmfan", "/hwmon/hwmon0/pwm1", None);
-    let mut ctl = FanController::new(cfg, io.clone(), "/hwmon");
+    let mut ctl = FanController::new(cfg, io.clone(), "/hwmon").unwrap();
 
     io.set_temp("/temp/a", Ok(60_000));
     ctl.tick(Duration::ZERO).unwrap();
@@ -329,7 +337,7 @@ fn hysteresis_holds_speed_on_small_cooldown() {
 fn scan_error_and_shutdown_rescan() {
     let io = Arc::new(FakeSysfs::default());
     io.state.lock().unwrap().scan_error = Some("missing hwmon".into());
-    let mut ctl = FanController::new(base_config(), io.clone(), "/hwmon");
+    let mut ctl = FanController::new(base_config(), io.clone(), "/hwmon").unwrap();
     assert!(ctl.tick(Duration::ZERO).is_err());
 
     io.state.lock().unwrap().scan_error = None;
@@ -342,18 +350,16 @@ fn scan_error_and_shutdown_rescan() {
 fn loop_once_missing_device_and_stop_signal_in_process() {
     // --once with no device fails immediately without spawning threads.
     let empty_io = Arc::new(FakeSysfs::default());
-    let ctl = FanController::new(base_config(), empty_io, "/hwmon");
-    let (_tx, rx) = mpsc::channel();
-    let err = service::run_with_stop(ctl, true, &rx).unwrap_err();
+    let ctl = FanController::new(base_config(), empty_io, "/hwmon").unwrap();
+    let err = service::run_once(ctl).unwrap_err();
     assert!(err.contains("no PWM device"));
 
     // --once with device writes PWM and preserves it (no shutdown write).
     let once_io = Arc::new(FakeSysfs::default());
     let pwm = once_io.add_device("pwmfan", "/hwmon/hwmon0/pwm1", None);
     once_io.set_temp("/temp/a", Ok(55_000));
-    let ctl = FanController::new(base_config(), once_io.clone(), "/hwmon");
-    let (_tx, rx) = mpsc::channel();
-    service::run_with_stop(ctl, true, &rx).unwrap();
+    let ctl = FanController::new(base_config(), once_io.clone(), "/hwmon").unwrap();
+    service::run_once(ctl).unwrap();
     assert_eq!(once_io.writes(), vec![(pwm, 144)]);
 
     // Long poll interval is interrupted immediately by stop signal and writes shutdown_pwm.
@@ -363,9 +369,9 @@ fn loop_once_missing_device_and_stop_signal_in_process() {
     let io = Arc::new(FakeSysfs::default());
     let pwm = io.add_device("pwmfan", "/hwmon/hwmon0/pwm1", None);
     io.set_temp("/temp/a", Ok(55_000));
-    let ctl = FanController::new(cfg, io.clone(), "/hwmon");
+    let ctl = FanController::new(cfg, io.clone(), "/hwmon").unwrap();
     let (tx, rx) = mpsc::channel();
-    let handle = thread::spawn(move || service::run_with_stop(ctl, false, &rx));
+    let handle = thread::spawn(move || service::run_with_stop(ctl, &rx));
     let deadline = Instant::now() + Duration::from_secs(2);
     while io.writes().is_empty() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));

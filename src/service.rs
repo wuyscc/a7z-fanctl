@@ -3,12 +3,19 @@ use signal_hook::{
     consts::{SIGINT, SIGTERM},
     iterator::Signals,
 };
-use std::{sync::mpsc, time::Instant};
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
-/// Runs the control loop using an injectable stop channel.
+/// Runs a single control tick without setting up signal handling.
+pub fn run_once(mut controller: FanController) -> Result<(), String> {
+    controller.tick(Duration::ZERO)
+}
+
+/// Runs the continuous control loop using an injectable stop channel.
 pub fn run_with_stop(
     mut controller: FanController,
-    once: bool,
     stop: &mpsc::Receiver<i32>,
 ) -> Result<(), String> {
     let start = Instant::now();
@@ -16,14 +23,7 @@ pub fn run_with_stop(
         if stop.try_recv().is_ok() {
             return controller.shutdown();
         }
-        let step = controller.tick(start.elapsed());
-        if once {
-            return if stop.try_recv().is_ok() {
-                controller.shutdown()
-            } else {
-                step
-            };
-        }
+        let _ = controller.tick(start.elapsed());
         match stop.recv_timeout(controller.wait_duration()) {
             Ok(signal) => {
                 log("info", format!("received signal {signal}; shutting down"));
@@ -40,8 +40,7 @@ pub fn run_with_stop(
 /// Blocking runner wired to OS SIGTERM/SIGINT signals.
 pub fn run(controller: FanController, once: bool) -> Result<(), String> {
     if once {
-        let (_sender, receiver) = mpsc::channel();
-        return run_with_stop(controller, true, &receiver);
+        return run_once(controller);
     }
     let mut signals = Signals::new([SIGTERM, SIGINT]).map_err(|e| format!("signal setup: {e}"))?;
     let handle = signals.handle();
@@ -54,7 +53,7 @@ pub fn run(controller: FanController, once: bool) -> Result<(), String> {
             }
         })
         .map_err(|e| format!("signal thread: {e}"))?;
-    let result = run_with_stop(controller, false, &receiver);
+    let result = run_with_stop(controller, &receiver);
     handle.close();
     worker
         .join()

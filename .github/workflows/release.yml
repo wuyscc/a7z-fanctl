@@ -72,12 +72,25 @@ jobs:
           config: cliff.toml
           args: --unreleased --tag "${{ needs.version.outputs.tag }}" --output RELEASE_NOTES.md
 
-      - name: Sync version into Cargo.toml and debian/changelog
+      - name: Sync version into Cargo.toml, Cargo.lock, and debian/changelog
         env:
           VERSION: ${{ needs.version.outputs.version }}
           TAG: ${{ needs.version.outputs.tag }}
         run: |
           sed -i "s/^version = \".*\"/version = \"${VERSION}\"/" Cargo.toml
+          python3 -c '
+          import os, pathlib, re, sys
+          version = os.environ["VERSION"]
+          lock = pathlib.Path("Cargo.lock")
+          text = lock.read_text(encoding="utf-8")
+          pattern = re.compile(
+              r"(\[\[package\]\]\nname = \"a7z-fanctl\"\nversion = \")[^\"]*(\"\n)"
+          )
+          new_text, count = pattern.subn(lambda m: f"{m.group(1)}{version}{m.group(2)}", text)
+          if count != 1:
+              sys.exit(f"Expected 1 a7z-fanctl package block in Cargo.lock, found {count}")
+          lock.write_text(new_text, encoding="utf-8")
+          '
           DATE=$(date -R)
           printf '%s\n' \
             "a7z-fanctl (${VERSION}-1) unstable; urgency=medium" \

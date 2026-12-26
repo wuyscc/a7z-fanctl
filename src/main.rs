@@ -25,7 +25,7 @@ fn run() -> Result<(), String> {
         }
         Action::Run { config, once } => {
             let config = Config::load(&config)?;
-            let controller = FanController::new(config, Arc::new(RealIo), DEFAULT_HWMON_ROOT);
+            let controller = FanController::new(config, Arc::new(RealIo), DEFAULT_HWMON_ROOT)?;
             service::run(controller, once)
         }
     }

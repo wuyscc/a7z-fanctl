@@ -3,7 +3,7 @@ use crate::{
     io::{HwmonEntry, SysfsIo},
     log,
 };
-use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Fault {
@@ -51,8 +51,13 @@ pub struct FanController {
 }
 
 impl FanController {
-    pub fn new(config: Config, io: Arc<dyn SysfsIo>, hwmon_root: impl Into<PathBuf>) -> Self {
-        Self {
+    pub fn new(
+        config: Config,
+        io: Arc<dyn SysfsIo>,
+        hwmon_root: impl Into<PathBuf>,
+    ) -> Result<Self, String> {
+        config.validate()?;
+        Ok(Self {
             config,
             io,
             hwmon_root: hwmon_root.into(),
@@ -62,7 +67,7 @@ impl FanController {
             last_temp: None,
             logs: LogThrottle::default(),
             wait: Duration::ZERO,
-        }
+        })
     }
 
     pub fn wait_duration(&self) -> Duration {
@@ -78,7 +83,7 @@ impl FanController {
             let _ = self.discover(Some(now));
         }
 
-        let target = match self.read_max_temp() {
+        let (target, reason) = match self.read_max_temp() {
             Ok((temp, warnings)) => {
                 if self.logs.recover(Fault::Temperature) {
                     log("info", "temperature sensor recovered");
@@ -88,7 +93,7 @@ impl FanController {
                 } else {
                     self.warn(Fault::TempWarnings, now, "warn", warnings.join("; "));
                 }
-                self.target_pwm(temp)
+                (self.target_pwm(temp), format!("temp={temp:.1}C"))
             }
             Err(e) => {
                 self.last_temp = None;
@@ -102,7 +107,7 @@ impl FanController {
                         self.config.fail_safe_pwm
                     ),
                 );
-                self.config.fail_safe_pwm
+                (self.config.fail_safe_pwm, "fail-safe".to_owned())
             }
         };
 
@@ -117,7 +122,7 @@ impl FanController {
             return Err("no PWM device".into());
         }
 
-        match self.write(target) {
+        match self.write(target, &reason) {
             Ok(()) => {
                 if self.logs.recover(Fault::Write) {
                     log("info", "PWM writes recovered");
@@ -144,7 +149,7 @@ impl FanController {
         }
         // Always attempt a fresh shutdown write, even if a prior write used this value.
         self.last_pwm = None;
-        self.write(value)
+        self.write(value, "shutdown")
     }
 
     fn warn(&mut self, key: Fault, now: Duration, level: &str, message: impl std::fmt::Display) {
@@ -271,31 +276,21 @@ impl FanController {
         target
     }
 
-    fn write(&mut self, value: u8) -> Result<(), String> {
+    fn write(&mut self, value: u8, reason: &str) -> Result<(), String> {
         let device = self.device.as_ref().ok_or("no PWM device")?;
-        match self.io.pwm_exists(&device.pwm) {
-            Ok(true) => {}
-            Ok(false) => return Err(format!("{} disappeared", device.pwm.display())),
-            Err(e) => return Err(Self::write_error(&device.pwm, e)),
+        if !self.io.pwm_exists(&device.pwm)? {
+            return Err(format!("{} disappeared", device.pwm.display()));
         }
         if self.last_pwm == Some(value) {
             return Ok(());
         }
-        self.io
-            .write_pwm(&device.pwm, value)
-            .map_err(|e| Self::write_error(&device.pwm, e))?;
+        self.io.write_pwm(&device.pwm, value)?;
         self.last_pwm = Some(value);
-        log("info", format!("PWM {} <- {value}", device.pwm.display()));
+        log(
+            "info",
+            format!("PWM {} <- {value} ({reason})", device.pwm.display()),
+        );
         Ok(())
-    }
-
-    fn write_error(path: &std::path::Path, e: io::Error) -> String {
-        let hint = if e.kind() == io::ErrorKind::PermissionDenied {
-            "; service requires write access to sysfs PWM (check root permissions and sandbox)"
-        } else {
-            ""
-        };
-        format!("{}: {e}{hint}", path.display())
     }
 }
 

@@ -4,6 +4,7 @@ CARGO ?= cargo
 PYTHON ?= python3
 RELEASE_NAME = a7z-fanctl-$(VERSION)-linux-arm64
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+DEB_VERSION = $(shell dpkg-parsechangelog -S Version)
 
 .PHONY: help fetch build fmt clippy test check licenses deb lintian source-archive release armbian-install armbian-test clean
 
@@ -49,7 +50,7 @@ deb:
 	$(MAKE) lintian
 
 lintian:
-	lintian ../a7z-fanctl_$$(dpkg-parsechangelog -S Version)_$$(dpkg-architecture -qDEB_HOST_ARCH).deb
+	lintian ../a7z-fanctl_$(DEB_VERSION)_$$(dpkg-architecture -qDEB_HOST_ARCH).deb
 
 source-archive:
 	LC_ALL=C COPYFILE_DISABLE=1 tar --no-xattrs --no-acls \
@@ -62,16 +63,17 @@ source-archive:
 release: deb
 	test "$$(uname -s)" = Linux
 	test "$$(dpkg-architecture -qDEB_HOST_ARCH)" = arm64
+	@case "$(DEB_VERSION)" in "$(VERSION)"-*) ;; *) echo "debian/changelog version $(DEB_VERSION) does not match Cargo.toml version $(VERSION)" >&2; exit 1 ;; esac
 	mkdir -p dist
 	rm -rf target/$(RELEASE_NAME) target/$(RELEASE_NAME)-deb
 	mkdir -p target/$(RELEASE_NAME)/config
-	dpkg-deb --extract ../a7z-fanctl_$$(dpkg-parsechangelog -S Version)_arm64.deb target/$(RELEASE_NAME)-deb
+	dpkg-deb --extract ../a7z-fanctl_$(DEB_VERSION)_arm64.deb target/$(RELEASE_NAME)-deb
 	install -m 0755 target/$(RELEASE_NAME)-deb/usr/sbin/a7z-fanctl target/$(RELEASE_NAME)/
 	install -m 0644 config/config.toml target/$(RELEASE_NAME)/config/config.toml
 	install -m 0644 debian/a7z-fanctl.service debian/a7z-fanctl.8 LICENSE README.md target/THIRD-PARTY-LICENSES.txt target/$(RELEASE_NAME)/
 	tar -C target -czf dist/$(RELEASE_NAME).tar.gz $(RELEASE_NAME)
-	cp ../a7z-fanctl_$$(dpkg-parsechangelog -S Version)_arm64.deb dist/
-	deb_version=$$(dpkg-parsechangelog -S Version); cd dist && sha256sum a7z-fanctl_$${deb_version}_arm64.deb $(RELEASE_NAME).tar.gz > SHA256SUMS
+	cp ../a7z-fanctl_$(DEB_VERSION)_arm64.deb dist/
+	cd dist && sha256sum a7z-fanctl_$(DEB_VERSION)_arm64.deb $(RELEASE_NAME).tar.gz > SHA256SUMS
 
 armbian-install:
 	. ./contrib/armbian/install.sh; _armbian_install "$(CURDIR)/contrib/armbian" / /usr/sbin/armbian-add-overlay

@@ -1,63 +1,70 @@
 # a7z-fanctl
 
-Automatically controls the Cubie A7Z PWM fan through the Linux hwmon sysfs interface based on CPU/SoC temperature.
-Supports linear speed control, device rediscovery, temperature fail-safe handling, and SIGTERM/SIGINT shutdown handling.
+Lightweight, zero-`unsafe` Rust PWM fan controller for **Radxa Cubie A7Z** on Linux `hwmon` sysfs.
 
-Targets Debian 13 (trixie) arm64, supporting Radxa's official Debian image and Debian 13-based Armbian. Licensed under MIT.
+- Reads all configured CPU/SoC thermal zones and drives the fan from the **hottest valid sensor**
+- Linear PWM curve with optional **cooling hysteresis**
+- Safe `pwmfan` discovery (no fallback to unrelated PWM nodes by default)
+- Automatic rediscovery, throttled fault logging, temperature fail-safe, and `SIGTERM`/`SIGINT` shutdown PWM write
+- Packaged for **Debian 13 (trixie) arm64** — works on both Radxa official Debian and Armbian
 
-## Usage
+MIT licensed.
 
-### Requirements
+## Quick Start
 
-- Radxa official Debian 13 or Debian 13-based Armbian, arm64, with systemd.
-- Fan hardware, kernel driver, and device tree configured so hwmon exposes a writable `pwm1` node.
-- At least one readable CPU/SoC temperature node.
-
-Other Linux systems with a compatible hwmon interface can also build and run from source.
-This program does not load drivers or modify device trees; stop any other service controlling the same fan before using it.
-
-### OS Installation Differences
-
-| OS Homepage | Verified Image |
-|---|---|
-| [Radxa Official Debian](https://github.com/radxa-build/radxa-a733) | [Trixie CLI (rsdk-t6)](https://github.com/radxa-build/radxa-a733/releases/download/rsdk-t6/radxa-a733_trixie_cli_t6.output_512.img.xz) |
-| [Armbian](https://armbian.cn/boards/cubie-a7z) | [Trixie vendor minimal](https://dl.armbian.com/cubie-a7z/Trixie_vendor_minimal) |
+1. **Install** the `.deb` from [Releases](https://github.com/wuyscc/a7z-fanctl/releases) (verify with `SHA256SUMS` first):
+   ```sh
+   sha256sum --ignore-missing --check SHA256SUMS
+   sudo apt-get install "./a7z-fanctl_<version>_arm64.deb"
+   ```
+2. **Validate and enable** the service:
+   ```sh
+   sudo /usr/sbin/a7z-fanctl --check-config
+   sudo systemctl enable --now a7z-fanctl
+   ```
+3. **Check status & logs**:
+   ```sh
+   systemctl status a7z-fanctl
+   sudo journalctl -u a7z-fanctl -b --no-pager
+   ```
 
 > [!IMPORTANT]
-> **Radxa Official Debian**: Verified images already expose the fan interface. Follow the installation and service setup steps below directly.
->
-> **Armbian**: If `pwmfan` and `pwm1` are already exposed, install directly. If the interface is missing, follow the [Armbian setup guide](contrib/armbian/README.md) to run `make armbian-install`, reboot manually, and then install the service.
+> **Radxa official Debian 13** exposes `pwmfan` out of the box.
+> **Armbian (`sun60iw2` vendor 6.6)**: if `pwmfan` is missing, follow [contrib/armbian/README.md](contrib/armbian/README.md) to run `make armbian-install`, reboot, and then enable `a7z-fanctl`.
 
-The Armbian image link is a rolling download URL; the included overlay targets the `sun60iw2` vendor 6.6 kernel.
-Both systems share the same package, default configuration, and service management commands.
+## Requirements
 
-### Download and Install
+- Radxa official Debian 13 or Debian 13-based Armbian (`arm64`, `systemd`)
+- Kernel driver and device tree exposing a writable `hwmon` `pwm1` node
+- At least one readable CPU/SoC temperature node
+- No other daemon controlling the same fan
 
-Select a release on this repository's GitHub **Releases** page and download the package and checksums:
+| OS | Verified Image |
+|---|---|
+| [Radxa Official Debian](https://github.com/radxa-build/radxa-a733) | [Trixie CLI (rsdk-t6)](https://github.com/radxa-build/radxa-a733/releases/download/rsdk-t6/radxa-a733_trixie_cli_t6.output_512.img.xz) |
+| [Armbian](https://armbian.com/boards/cubie-a7z) | [Trixie vendor minimal](https://dl.armbian.com/cubie-a7z/Trixie_vendor_minimal) |
 
-| File | Purpose |
+## Installation Options
+
+Release assets target Debian 13 `arm64` (dynamically linked against glibc; not for Alpine/musl or macOS):
+
+| Asset | Contents |
 |---|---|
 | `a7z-fanctl_<version>_arm64.deb` | Debian package (recommended) |
-| `a7z-fanctl-<version>-linux-arm64.tar.gz` | Binary tarball with default config, systemd unit, man page, and licenses |
-| `SHA256SUMS` | SHA-256 checksums for the files above |
+| `a7z-fanctl-<version>-linux-arm64.tar.gz` | Binary, default config, systemd unit, man page, and licenses |
+| `SHA256SUMS` | SHA-256 checksums |
 
-Both packages target Debian 13 arm64. The binary is dynamically linked against glibc and does not run on Alpine/musl or macOS.
-`<version>` denotes the version segment in each filename; the `.deb` version includes the Debian revision.
-Replace the placeholders with the actual downloaded filenames. Place the chosen package and `SHA256SUMS` in the same directory and verify integrity first:
-
-```sh
-sha256sum --ignore-missing --check SHA256SUMS
-```
-
-**Option 1: Install the `.deb` package**
+### Option 1: Debian package (recommended)
 
 ```sh
 sudo apt-get install "./a7z-fanctl_<version>_arm64.deb"
 ```
 
-Then validate the configuration and enable the service as described below.
+Config is managed as a Debian conffile: upgrades preserve local edits and restart the service only if it was already running.
 
-**Option 2: Use the binary tarball directly**
+### Option 2: Binary tarball
+
+Run directly in the foreground (Ctrl+C triggers `shutdown_pwm`):
 
 ```sh
 tar -xzf "a7z-fanctl-<version>-linux-arm64.tar.gz"
@@ -66,8 +73,7 @@ cd "a7z-fanctl-<version>-linux-arm64"
 sudo ./a7z-fanctl --config config/config.toml
 ```
 
-The last command runs continuously in the foreground; Ctrl+C triggers the shutdown PWM write.
-To manage it with systemd, stop the foreground process and install manually:
+Or install manually under `systemd`:
 
 ```sh
 sudo install -m 0755 a7z-fanctl /usr/sbin/a7z-fanctl
@@ -82,83 +88,54 @@ sudo install -m 0644 README.md LICENSE THIRD-PARTY-LICENSES.txt /usr/share/doc/a
 sudo systemctl daemon-reload
 ```
 
-Then start the service using the steps below. Choose only one installation method; manually installed files are not managed by dpkg.
+Use only one installation method; manually installed files are not managed by `dpkg`.
 
-### Default Configuration
+## Configuration
 
-The [default configuration](config/config.toml) has been verified on real hardware running both Radxa official Debian and Armbian with the overlay above:
-it automatically locates the hwmon device named `pwmfan` and reads CPU thermal zones `zone0` and `zone3` in order.
-On A7Z boards running the same kernel and driver, no edits are normally needed—check the config and start the service.
+Edit `/etc/a7z-fanctl/config.toml` (defaults in [config/config.toml](config/config.toml) work as-is on verified A7Z images):
 
-To adjust the fan curve, edit `/etc/a7z-fanctl/config.toml`:
-
-| Option | Default | Description |
+| Option | Default | Notes |
 |---|---|---|
-| `temp_paths` | thermal_zone0/temp, thermal_zone3/temp (see default config for full paths) | Reads all sensors and uses the highest valid temperature; warns on failed sensors. At least one absolute path required |
-| `temp_min` / `temp_max` | 40.0 / 75.0 | Curve temperature bounds in °C; finite and `temp_min < temp_max` |
-| `hysteresis` | 0.0 (optional) | Degrees °C temperature must drop before lowering fan speed; finite and `>= 0` |
-| `min_pwm` / `max_pwm` | 60 / 255 | PWM endpoints; `min_pwm <= max_pwm` |
-| `poll_interval_seconds` | 2 | Normal control loop interval |
-| `rediscovery_interval_seconds` | 10 | Scan interval when no device is present, and throttle interval for repeated failure logs |
-| `disconnected_retry_seconds` | 5 | Wait time before rediscovery after disconnect or write failure |
-| `fail_safe_pwm` | 255 | Used when all temperature sensors fail |
-| `shutdown_pwm` | 255 | Written on SIGTERM/SIGINT; omit to skip writing on exit |
-| `preferred_hwmon_name` | `pwmfan` | Non-empty preferred hwmon `name` |
-| `allow_pwm_fallback` | false | Whether to select another device with `pwm1` when the preferred device is missing |
+| `temp_paths` | `thermal_zone0/temp`, `thermal_zone3/temp` | Full absolute paths. Reads all sensors and uses the **highest valid** temperature; warns on failed sensors |
+| `temp_min` / `temp_max` | `40.0` / `75.0` | °C curve bounds (finite, `temp_min < temp_max`) |
+| `hysteresis` | `0.0` *(optional)* | °C drop required before lowering fan speed (finite, `>= 0`). Ramping up is always immediate |
+| `min_pwm` / `max_pwm` | `60` / `255` | PWM endpoints (`0..=255`, `min_pwm <= max_pwm`) |
+| `poll_interval_seconds` | `2` | Control loop interval (positive integer) |
+| `rediscovery_interval_seconds` | `10` | Scan retry interval when missing, and log throttle window |
+| `disconnected_retry_seconds` | `5` | Retry wait after disconnect or write error |
+| `fail_safe_pwm` | `255` | Used when all temperature sensors fail |
+| `shutdown_pwm` | `255` *(optional)* | Written on `SIGTERM`/`SIGINT`; omit or comment out to skip (TOML has no `null`) |
+| `preferred_hwmon_name` | `"pwmfan"` | Exact `hwmon` `name` match; non-empty, no surrounding whitespace |
+| `allow_pwm_fallback` | `false` | Allow falling back to another device with `pwm1` |
 
-All PWM values are integers in `0..=255`, and all intervals are positive integer seconds. Every option except `shutdown_pwm` and `hysteresis` is required;
-unknown fields and invalid values fail with a non-zero exit code. TOML does not support `null`; delete or comment out `shutdown_pwm` to disable the shutdown write.
+Every field except `shutdown_pwm` and `hysteresis` is required; unknown keys and invalid values fail fast with a non-zero exit code.
 
-Temperature nodes report integer millidegrees Celsius (e.g., `55000` means 55°C), accepted in the range −40°C to 150°C.
-All configured sensors are read and the highest valid reading is used; invalid or missing sensors log a throttled warning while remaining sensors continue to drive the fan.
-Temperatures at or below `temp_min` output `min_pwm`, at or above `temp_max` output `max_pwm`,
-and values in between are linearly interpolated and rounded to the nearest integer (e.g., 55°C maps to PWM 144).
-Devices are sorted by path; exact `preferred_hwmon_name` matches take priority over fallback. When multiple candidates exist, a warning and the selected device are logged.
+- Temperatures are integer millidegrees Celsius (`55000` = 55°C), accepted in `−40°C..=150°C`.
+- Below `temp_min` → `min_pwm`; above `temp_max` → `max_pwm`; in between → rounded linear interpolation (e.g., 55°C → PWM `144`).
+- Devices are sorted by path; exact `preferred_hwmon_name` matches take priority over fallback. Multiple candidates log a warning.
 
-### Starting and Daily Management
-
-Validate the configuration and enable the service:
+## Daily Management
 
 ```sh
-sudo /usr/sbin/a7z-fanctl --check-config
-sudo systemctl enable --now a7z-fanctl
+sudo systemctl restart a7z-fanctl   # Apply config changes
+sudo systemctl stop a7z-fanctl      # Stop control (Unit uses Restart=on-failure)
+sudo /usr/sbin/a7z-fanctl --once    # Run one cycle and keep the written PWM
+man a7z-fanctl                      # CLI flags and exit codes
 ```
 
-Check status and logs:
+During steady temperature, identical PWM values are not written repeatedly. After device rediscovery, PWM is written fresh. `SIGKILL` and power loss cannot trigger `shutdown_pwm`.
+
+### Upgrade & Uninstall
+
+**.deb package:**
 
 ```sh
-systemctl status a7z-fanctl
-sudo journalctl -u a7z-fanctl -b --no-pager
+sudo apt-get install "./a7z-fanctl_<version>_arm64.deb"   # Upgrade
+sudo apt-get remove a7z-fanctl                             # Stop service, keep config
+sudo apt-get purge a7z-fanctl                              # Remove config and enablement
 ```
 
-Configuration is loaded at startup, so restart after editing. To stop fan control, run `stop`:
-
-```sh
-sudo systemctl restart a7z-fanctl
-sudo systemctl stop a7z-fanctl
-```
-
-During normal operation, identical PWM values are not written repeatedly; after rediscovering a device, PWM is written again. If all temperature sensors fail,
-`fail_safe_pwm` is written until a sensor recovers. When PWM is unavailable, errors are logged and retried with log throttling for repeated faults.
-SIGTERM/SIGINT interrupts waiting and attempts to write `shutdown_pwm`; a write failure logs an error and exits non-zero.
-SIGKILL and power loss cannot run the shutdown write. The unit uses `Restart=on-failure`, so an explicit `stop` keeps it stopped.
-
-For debugging, use `--check-config` to validate the config or `--once` to run one cycle and keep the resulting PWM value.
-See `a7z-fanctl --help` or `man a7z-fanctl` for all options, mutual exclusions, and exit codes.
-
-### Upgrading and Uninstalling
-
-For `.deb` installs, install the new `.deb` to upgrade. The config file is managed as a Debian conffile, preserving local edits and prompting via dpkg on conflicts.
-A running service restarts after upgrade; a stopped service remains stopped.
-
-```sh
-sudo apt-get install "./a7z-fanctl_<version>_arm64.deb"
-sudo apt-get remove a7z-fanctl  # Stop service, keep config
-sudo apt-get purge a7z-fanctl   # Remove config and service enablement
-```
-
-For manual tarball installs, stop the service before upgrading, replace the binary and unit file while keeping the existing config,
-then run `sudo systemctl daemon-reload` and start the service again. To uninstall manually:
+**Manual tarball:** stop the service, replace the binary and unit file (keeping `/etc/a7z-fanctl/config.toml`), run `sudo systemctl daemon-reload`, and start it again. To uninstall:
 
 ```sh
 sudo systemctl disable --now a7z-fanctl
@@ -168,11 +145,9 @@ sudo rm -rf /usr/share/doc/a7z-fanctl
 sudo systemctl daemon-reload
 ```
 
-These commands preserve `/etc/a7z-fanctl/`, which you can remove manually if desired.
+## Troubleshooting
 
-### Troubleshooting
-
-After changing kernels, device trees, or fan drivers, if the default configuration cannot find the device, inspect the sysfs nodes:
+Inspect available thermal zones and `hwmon` nodes:
 
 ```sh
 for z in /sys/class/thermal/thermal_zone*; do
@@ -184,134 +159,80 @@ for h in /sys/class/hwmon/hwmon*; do
 done
 ```
 
-Update `temp_paths` and `preferred_hwmon_name` based on the output.
-Platform driver names can differ from the hwmon `name`, and indices like `hwmon0` are not stable across boots; the controller scans them automatically.
-**Writing to the wrong PWM node can drive unrelated hardware, so avoid blindly enabling fallback.** Fallback is disabled by default;
-if `pwmfan` is missing, the service waits and rescans rather than touching other PWM devices.
+`hwmon0` indices are not stable across boots — the controller scans them automatically. **Avoid blindly enabling `allow_pwm_fallback`**, since writing the wrong `pwm1` node can drive unrelated hardware.
 
-- **Permission denied**: Check root privileges, node permissions, read-only mounts, and custom systemd drop-ins. Do not grant write access to all of `/sys`.
-- **Missing `pwm1`**: Check the kernel driver, device tree, driver binding, and hwmon `name`. Having temperature nodes alone does not imply fan control support.
-- **`pwm1_enable`**: Read and logged only; never modified automatically. Semantics vary by driver, so do not assume `1` always means manual mode;
-  refer to your kernel's [driver documentation](https://docs.kernel.org/hwmon/pwm-fan.html).
-- **Fan does not spin**: Stop the service, confirm the device identity, and test manually. Replace `hwmonX` with the verified directory:
-
+- **Permission denied**: check root privileges, sysfs node permissions, read-only mounts, and systemd drop-ins. Do not open write access to all of `/sys`.
+- **Missing `pwm1`**: verify kernel driver, device tree overlay, and driver binding.
+- **`pwm1_enable`**: read and logged only; never modified automatically. Behavior varies by driver — see the [kernel pwm-fan docs](https://docs.kernel.org/hwmon/pwm-fan.html).
+- **Fan does not spin**: stop `a7z-fanctl`, confirm `hwmonX` identity, and test manually:
   ```sh
   sudo systemctl stop a7z-fanctl
   cat /sys/class/hwmon/hwmonX/name
-  cat /sys/class/hwmon/hwmonX/pwm1_enable  # may not exist
   printf '255\n' | sudo tee /sys/class/hwmon/hwmonX/pwm1
-  cat /sys/class/hwmon/hwmonX/pwm1
   ```
-
-  If PWM 255 still does not spin the fan, check power, wiring, device tree, and driver state.
-  After replacing a fan, verify its minimum starting PWM; the default `60` may not suit every fan. Do not write `pwm1_enable` blindly.
-  When the PWM node is unavailable or unwritable, software cannot guarantee actual fan speed.
+  If PWM `255` still does not spin the fan, check power, wiring, and driver state. After replacing a fan, verify its minimum starting PWM (default `60`).
 
 ## Development
 
 ### Requirements
 
-| Task | Requirements |
+| Task | Tools |
 |---|---|
-| Build and test Rust binary | Rust >=1.85, Cargo, Make, C linker, and system dev libraries |
-| Formatting and linting | rustfmt, Clippy |
-| Generate third-party license notices | Python >=3.11 |
-| Build `.deb` package | Debian 13, build-essential, debhelper compat 13, Rust/Cargo, Python, Lintian |
-
-Debian packages are built natively on Debian 13 arm64; cross-compilation is not configured.
-macOS can compile and run mocked tests, but the resulting Mach-O binary cannot be installed on Debian or control Linux sysfs.
-
-To set up the full build environment on Debian:
+| Build & test | Rust >= 1.85, Cargo, Make, C linker |
+| Lint & format | `rustfmt`, `clippy` |
+| License notices | Python >= 3.11 |
+| `.deb` packaging | Debian 13 `arm64`, `build-essential`, `debhelper` compat 13, `lintian` |
 
 ```sh
+# Debian setup
 sudo apt-get update
 sudo apt-get install build-essential debhelper cargo rustc rustfmt rust-clippy python3 lintian
 ```
 
-When using rustup, install the lint components with `rustup component add rustfmt clippy`.
-Run all commands below from the repository root.
-
-### Build and Check
+### Build & Check
 
 ```sh
-make fetch   # Download dependencies locked in Cargo.lock (network required)
-make build   # Offline release build
-make check   # Formatting, strict Clippy, tests, and release build
+make fetch   # Download crates locked in Cargo.lock (network required)
+make check   # rustfmt, strict clippy (-D warnings), tests, and release build
+make build   # Offline release build -> target/release/a7z-fanctl
 ```
 
-The binary is written to `target/release/a7z-fanctl`. You can validate the bundled config with:
+Subsequent builds and tests run with `--locked --offline`. Verify MSRV with `make check CARGO="cargo +1.85.0"`.
+
+- **Rust tests** cover config validation, `SysfsIo` real filesystem semantics (including single-`write(2)` and no-create guarantees), max-temp fallback, hysteresis, rediscovery, fail-safe, CLI parsing, and in-process stop-signal shutdown using an in-memory `FakeSysfs` adapter.
+- **Armbian installer tests** run via `make armbian-test` (requires Python 3 and `device-tree-compiler`).
+
+### Packaging & Releases
 
 ```sh
-target/release/a7z-fanctl --check-config --config config/config.toml
+make deb              # Build .deb and run lintian (../a7z-fanctl_<ver>_arm64.deb)
+make release          # Build .deb, .tar.gz, and SHA256SUMS in dist/ (Debian 13 arm64)
+make source-archive   # Create upstream .orig.tar.gz for 3.0 (quilt)
+make licenses         # Generate target/THIRD-PARTY-LICENSES.txt
 ```
 
-This repository commits `Cargo.lock` instead of vendoring crates; dependencies live in the user's Cargo cache.
-Run `make fetch` once before building; subsequent builds and tests use `--locked --offline`.
-With rustup, you can verify the MSRV via `make check CARGO="cargo +1.85.0"`
-(requires that toolchain along with its rustfmt and Clippy components).
+GitHub Actions automates both checks and releases:
 
-Tests use temporary directories and mocked I/O covering config validation, temperature fallback, device discovery, write recovery, fail-safe handling, and log throttling.
-Subprocess tests verify `--once` and SIGTERM/SIGINT without touching real `/sys`.
-Armbian overlay installer tests require Python 3 and `device-tree-compiler`, and run via `make armbian-test`.
+- **[ci.yml](.github/workflows/ci.yml)** — runs `make check` and `make armbian-test` on pushes and PRs.
+- **[release.yml](.github/workflows/release.yml)** — on pushes to `main` (or manual dispatch), computes the next SemVer tag with `git-cliff` ([cliff.toml](cliff.toml)), builds native Debian 13 `arm64` `.deb` / `.tar.gz` / `SHA256SUMS` inside `debian:trixie`, pushes the tag, and publishes the GitHub Release.
 
-### Debian Packaging
-
-With the dependency cache populated, run:
-
-```sh
-make deb
-```
-
-This runs `dpkg-buildpackage -us -uc -b` followed by Lintian, placing outputs in the parent directory,
-for example `../a7z-fanctl_<version>_arm64.deb`. You can also invoke `dpkg-buildpackage -us -uc -b`
-directly and then run `make lintian`. The binary installs to `/usr/sbin` and the unit to `/usr/lib/systemd/system`.
-
-The source package uses `3.0 (quilt)`. To build a source package:
-
-```sh
-make source-archive
-dpkg-buildpackage -us -uc -S
-```
-
-The source package does not bundle third-party crate sources, so prepare the Cargo cache before building. Packaging runs offline, and cleaning `target/` preserves the user cache.
-This is intended for local distribution rather than official Debian archive Rust packaging conventions.
-
-### Generating Release Assets
-
-On a Debian 13 arm64 build host with the dependency cache populated, run:
-
-```sh
-make release
-```
-
-This builds and checks the `.deb` package, then writes the `.deb`, binary tarball, and `SHA256SUMS` to `dist/`.
-Both archives share the same release binary and generated license notices.
-
-### Dependency and License Maintenance
-
-After updating dependencies, verify the lockfile and MSRV compatibility:
-
-```sh
-cargo update
-make fetch
-make licenses
-make check
-```
-
-`make licenses` generates `target/THIRD-PARTY-LICENSES.txt` for the target's non-dev dependency graph,
-deduplicating identical license texts while preserving full copyright notices. The file is not committed; it is generated during Debian builds and packaged automatically.
-The script accepts `--target TRIPLE` to select the target platform for license generation.
-
-### Project Layout and Common Commands
+### Repository Layout
 
 | Path | Contents |
 |---|---|
-| `src/` | Config, temperature reader, hwmon scanner, controller, CLI, and service loop |
-| `tests/` | Integration and subprocess tests |
+| `src/main.rs` | Thin process adapter wiring `RealIo`, `/sys/class/hwmon`, and OS signals |
+| `src/lib.rs` | Crate root (`#![forbid(unsafe_code)]`) and shared `log()` helper |
+| `src/cli.rs` | Typed argument parsing (`Action`) with no hardware dependencies |
+| `src/config.rs` | TOML loading and validation (`Config`) |
+| `src/controller.rs` | `FanController`: discovery, max-temp read, curve + hysteresis, fault throttling, write dedup |
+| `src/io.rs` | `SysfsIo` seam and `RealIo` single-`write(2)` adapter |
+| `src/service.rs` | Control loop runner (`run_with_stop` / `run`) with OS signal handling |
+| `tests/` | Integration tests (`FakeSysfs` + `RealIo`) and Armbian installer tests |
 | `config/` | Default A7Z configuration |
-| `debian/` | Debian packaging, systemd unit, and man page |
-| `contrib/armbian/` | Armbian fan overlay, installer script, and documentation |
-| `scripts/` | Third-party license notice generator |
+| `debian/` | Debian packaging, hardened `a7z-fanctl.service`, and `a7z-fanctl.8` man page |
+| `contrib/armbian/` | Armbian PWM fan overlay, installer script, and setup guide |
+| `scripts/` | Deduplicated third-party license notice generator |
+| `.github/workflows/` | CI and automated `git-cliff` Debian release workflows |
+| `cliff.toml` | Conventional commit SemVer rules for `git-cliff` |
 
-Run `make help` to list all targets; `make fmt`, `make clippy`, and `make test` can be run individually,
-and `make clean` removes build artifacts. Text files use UTF-8, LF line endings, and trailing newlines; `Makefile` and `debian/rules` use tabs.
+Run `make help` for all targets. Text files use UTF-8, LF endings, and trailing newlines; `Makefile` and `debian/rules` use tabs.

@@ -25,8 +25,8 @@ pub struct HwmonScan {
 pub trait SysfsIo: Send + Sync {
     fn list_hwmon(&self, root: &Path) -> Result<HwmonScan, String>;
     fn read_temp(&self, path: &Path) -> Result<i64, String>;
-    fn pwm_exists(&self, path: &Path) -> io::Result<bool>;
-    fn write_pwm(&self, path: &Path, value: u8) -> io::Result<()>;
+    fn pwm_exists(&self, path: &Path) -> Result<bool, String>;
+    fn write_pwm(&self, path: &Path, value: u8) -> Result<(), String>;
 }
 
 pub struct RealIo;
@@ -96,15 +96,28 @@ impl SysfsIo for RealIo {
         }
     }
 
-    fn pwm_exists(&self, path: &Path) -> io::Result<bool> {
-        path.try_exists()
+    fn pwm_exists(&self, path: &Path) -> Result<bool, String> {
+        path.try_exists().map_err(|e| pwm_io_error(path, e))
     }
 
-    fn write_pwm(&self, path: &Path, value: u8) -> io::Result<()> {
+    fn write_pwm(&self, path: &Path, value: u8) -> Result<(), String> {
         // No create: a hot-unplug race must never create a fake control file.
-        let mut file = OpenOptions::new().write(true).truncate(true).open(path)?;
-        write_pwm_message(&mut file, value)
+        let mut file = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .map_err(|e| pwm_io_error(path, e))?;
+        write_pwm_message(&mut file, value).map_err(|e| pwm_io_error(path, e))
     }
+}
+
+fn pwm_io_error(path: &Path, e: io::Error) -> String {
+    let hint = if e.kind() == io::ErrorKind::PermissionDenied {
+        "; service requires write access to sysfs PWM (check root permissions and sandbox)"
+    } else {
+        ""
+    };
+    format!("{}: {e}{hint}", path.display())
 }
 
 // sysfs invokes store() once per write(2), not once per formatted message.
@@ -179,5 +192,19 @@ mod tests {
             io::ErrorKind::WriteZero
         );
         assert_eq!(store.calls, 1);
+    }
+
+    #[test]
+    fn permission_denied_error_includes_hint() {
+        let msg = pwm_io_error(
+            Path::new("/sys/class/hwmon/hwmon0/pwm1"),
+            io::Error::from(io::ErrorKind::PermissionDenied),
+        );
+        assert!(msg.contains("requires write access"));
+        let other = pwm_io_error(
+            Path::new("/sys/class/hwmon/hwmon0/pwm1"),
+            io::Error::from(io::ErrorKind::NotFound),
+        );
+        assert!(!other.contains("requires write access"));
     }
 }
