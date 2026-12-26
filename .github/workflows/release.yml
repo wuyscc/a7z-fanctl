@@ -59,7 +59,7 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential debhelper cargo rustc rustfmt rust-clippy \
-            python3 lintian dpkg-dev git ca-certificates curl
+            python3 lintian dpkg-dev git ca-certificates curl jq
 
       - name: Checkout full history
         uses: actions/checkout@v7
